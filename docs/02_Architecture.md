@@ -1,13 +1,32 @@
 # GameAgent 技术与架构设计文档
 
-> 版本：V0.1｜状态：拟议架构基线｜日期：2026-12-01
-> 需求基线：[PRD](01_PRD.md) · 交付规划：[开发路线规划](03_Roadmap.md)
+> 版本：V0.2｜状态：依赖顺序修订，待 M0 契约确认｜日期：2026-12-01
+> 需求基线：[PRD](01_PRD.md) · 交付规划：[开发路线规划](03_Roadmap.md) · [学习路线](04_Learning_Roadmap.md)
 
 ## 1. 架构目标与选型原则
 
 GameAgent 包含游戏推荐与攻略搜索两项核心业务。两者共享用户数据、会话状态、记忆管理及统一 Agent Runtime，但内部推荐算法、外部知识获取逻辑独立实现。采用模块化单体 + 独立异步 Worker，避免在个人项目初期拆分过多微服务。
 
-以需求为技术选型依据：确定性过滤、排序、权限、计算与事务由代码负责；LLM 负责语言理解、动态工具选择、复杂任务拆解、证据分析和解释。所有工具输出为可验证的结构化数据；不把推荐、检索的内部每一步都拆成 LLM 决策。Steam 只读；公共攻略按需搜索，不做全游戏知识库。技术栈及参数均为设计提案，需在 M0 完成接口与数据验证。
+以需求为技术选型依据：确定性过滤、排序、权限、计算与事务由代码负责；LLM 负责语言理解、动态工具选择、复杂任务拆解、证据分析和解释。所有工具输出为可验证的结构化数据；不把推荐、检索的内部每一步都拆成 LLM 决策。Steam 只读；公共攻略按需搜索，不做全游戏知识库。技术栈及参数均为设计提案，需在 M0 完成接口与数据验证。本版以 PRD V0.1（含 R-SEA-04 修订）为不变的业务基线；M0–M9 为唯一正式开发顺序。P1 不得成为 P0 的运行依赖。
+
+### 1.1 依赖顺序与结构稳定原则
+
+本项目持续建设同一个可运行软件，非多个 Demo 拼接。阶段完成后冻结已验证的公开契约、所有权边界和数据一致性语义；实现细节可优化、缺陷可修复、数据表可增量迁移。后续新增功能优先通过组合、适配器及新增模块接入，不随意重写既有模块。仅在确有业务需求时定义扩展接口，不提前实现未使用的框架。
+
+| 阶段 | 本阶段首次实现/冻结的结构 | 后续扩展 |
+|---|---|---|
+| M0 | 数据源/许可、技术 PoC、核心契约草案及依赖图 | 各模块首次实现前细化契约，不冻结未经验证的具体算法 |
+| M1 | Catalog、Library、Profile/Preference 存储与事务服务；身份、版本、事件、幂等、Outbox 持久化契约 | M2 画像计算，M3 投递消费，M5 自然语言偏好写入复用 |
+| M2 | 推荐请求/结果、索引与版本快照、画像计算接口、无缓存实现 | M3 缓存装饰及异步执行不改变推荐接口 |
+| M3 | 缓存代理、任务/Outbox/Worker、版本防覆盖和故障恢复 | 后续新增任务处理器，不改已有业务事务 |
+| M4 | ToolSpec、Executor、RunState、Checkpoint、事件流、基础 ContextBuilder、结果引用 | M5 增加上下文来源；M6 注册搜索工具；M7 MCP 适配；M8 规划策略 |
+| M5 | 工作状态、长期记忆提取和检索、上下文构建规则 | M6 增加证据上下文；M8 优化预算与压缩 |
+| M6 | SearchProvider、Run 级证据存储/引用、证据评估、复合任务 | M8 公共索引通过证据读取接口扩展 |
+| M7 | MCP adapter、动态工具分组（P1） | 原生工具及 P0 路径保持独立 |
+| M8 | 按需规划、长上下文优化、按需知识复用及可选业务增强（P1） | 不更换 Runtime、执行器或存储权威来源 |
+| M9 | 全量回归、实验报告与交付 | 不留必需的架构补课 |
+
+依赖方向：domain/契约 → 业务 service → 推荐/任务适配器 → Agent runtime → 工具注册与上下文来源 → 搜索/MCP/规划增强（此处箭头表示开发先后；代码依赖只能指向已实现的契约及基础服务）。业务 service 不反向依赖 Agent；Runtime 不导入具体推荐、搜索、记忆或 MCP 实现，由应用装配注册工具和上下文来源。P1 禁用时 P0 测试必须全通过。
 
 ## 2. 系统总体架构
 
@@ -78,9 +97,16 @@ flowchart TD
 | agent_runs / tool_calls | run_id、status、checkpoint、budget、tool_call_id、args、result_ref、error、attempt、timestamps |
 | tool_idempotency | user_id、operation、idempotency_key、request_hash、result；唯一键；与业务写入同事务提交 |
 | tasks / outbox | task_id、dedup_key、target_version、status、attempt、next_attempt_at、lease_owner、lease_until、fencing_token、payload |
+| run_evidence（P0，M6） | run_id、evidence_id、game_id、URL、来源、版本线索（可空）、抓取时间、内容引用、许可/生命周期；仅当前授权 Run 可读 |
 | evidence_documents（P1） | game_id、url、source_type、content_hash、version_scope、fetched_at、expires_at、license_policy、storage_ref |
 | evidence_chunks（P1） | document_id、chunk_id、text、embedding、index_version；删除时同步清理索引 |
 | player_game_state（P1） | user_id、game_id、save_id、version、state、updated_at、source；仅保存用户授权信息 |
+
+### 4.2 分阶段迁移与一致性契约
+
+M1 建立 users、目录、库、清单、行为事件、显式偏好（memories 的基础字段）、画像元数据、版本字段、业务幂等与任务/Outbox 持久化契约。此时没有画像 Worker：行为写入同事务保留待处理事件，推断画像可为空。M2 引入同步画像计算和索引发布；M3 接入既有事件/任务契约，开启可靠消费者，不更换行为写入路径。M1 的任务表可仅用于记录待处理意图，不启动未来任务；M3 启用前明确补算/消费水位，避免历史事件无限重放。M4 增加 conversation/run/tool/checkpoint/event 表；M6 增加 Run 级证据元数据；P1 表按需增量迁移，不提前创建全部空表。
+
+用户显式偏好由同一个 PreferenceService 读写，M1 可通过确定性接口/fixture 设置，M5 增加 LLM 提取与场景化读取，不能另建第二套权威偏好库。行为版本与画像版本单调递增；行为提交和显式偏好提交分别与对应版本同事务。画像计算结果带 source_behavior_version，旧结果不能覆盖新结果；发布画像时递增 profile_version。目录、索引和模型版本通过有效快照发布，不在未构建完毕时切换。
 
 数据导入需记录来源、快照日期、许可、字段覆盖率、重复率及对齐率。先验证同一 Steam AppID 与其他源标识的映射，不用字符串近似匹配直接覆盖已有实体。离线推荐数据只用于实验，避免混入真实用户数据。对游戏版本、语言、联机模式、人数等属性保留来源及未知状态。
 
@@ -101,6 +127,8 @@ flowchart TD
 ```
 
 user_id 从认证上下文注入，不由 LLM 自行指定。服务校验条件类型、数量及范围。返回 `items[{game_id, attributes, score, reason_facts, source, owned_status}]`、`unmet_count`、`unknown_fields`、`applied_constraints`、`data_versions`。LLM 根据 reason_facts 解释，不允许编造字段。
+
+M2 冻结 RecommendationRequest/RecommendationResult 契约和版本快照读取接口，完成无缓存实现；M3 通过 CachedRecommendationService 组合原服务，首页、API 和后续 Agent 工具共享同一个推荐入口。缓存 Key 由实际生效的约束与版本生成，不依赖聊天消息或 LLM；用户当前明确例外由服务端校验后参与归一化。画像计算与发布分离：M2 同步调用计算器，M3 Worker 复用同一个计算器并以版本条件提交。推荐请求读取已提交版本；显式排除即时生效，推断画像未就绪时允许使用带版本的旧画像或冷启动结果，但不得误用旧版本缓存。
 
 ### 5.2 推荐计算
 
@@ -139,6 +167,22 @@ flowchart TD
 使用 `SET key token NX PX lease_ms` 获取锁，Lua 比较 token 后释放；锁超时需考虑计算耗时及续租，不能承诺故障情形下严格只计算一次。Redis 不可用时受控直算、限流并记录降级；不使用旧用户版本绕过硬性排除。计算使用一致的数据快照或写入前版本校验，旧版本结果不能写入新版本 Key；并发发生反馈时，新请求读最新已提交版本。对异步画像尚未更新的情况，显式偏好同步应用，推断信号允许暂时滞后且记录版本。
 
 ## 6. Agent Runtime 与工具系统（R-AGT-01/03/04/05，R-ENG-04/06）
+
+### 6.0 首次实现时的必要契约（M4）
+
+以下为拟定接口语义，具体 Python 类型与错误枚举在 M4 开发前锁定；M0 只确认模块边界，不提前编写空实现。
+
+| 契约 | 输入/输出及约束 |
+|---|---|
+| LLMProvider | messages、tool schemas、budget → 标准化文本/工具动作/usage；模型 SDK 差异在 adapter 内处理 |
+| DecisionStrategy | run snapshot、context → 工具动作/最终回答/澄清；基础 ReAct 可运行，P1 规划通过相同动作执行入口及额外子任务状态扩展 |
+| ContextBuilder | RunState、认证身份、可用工具及结果引用 → model messages；基础实现仅最近消息/必要任务信息；M5 注册记忆来源，M6 注册证据来源 |
+| ToolSpec/ToolExecutor | 工具名、结构化 schema、权限/副作用、timeout、handler；输入带服务端 actor、run_id、action_id、deadline；返回标准 ToolResult |
+| ToolResult | status、data 或 result_ref、provenance、error_code、retryable；引用为受访问控制的稳定 ID，P0 小结果可内联，M6 网页证据存 Run 级存储，P1 再扩展外置与复用 |
+| StateStore/Checkpoint | 读取、条件提交 RunState 与 checkpoint；记录 schema_version、revision、owner/fence、稳定动作 ID；同 Run 仅有效执行者推进 |
+| RunEventStore | 稳定 event_id、run_id、type、payload、timestamp；SSE 重连只订阅已持久化事件，不重新执行任务 |
+
+RunState 必须包含当前消息/任务引用、预算剩余、动作/工具结果记录、取消标志、checkpoint 版本；可按需扩展工作状态、证据引用或计划子任务字段。不把具体游戏、搜索或 MCP 逻辑写入 Runtime 主循环。状态迁移采用增量字段和可读旧版本策略，未实现的模块不列为启动依赖。
 
 ### 6.1 执行模型
 
@@ -184,6 +228,8 @@ Run 状态：`CREATED → RUNNING → WAITING_USER / SUCCEEDED / PARTIAL / FAILE
 
 ### 6.3 Checkpoint 与可靠写入
 
+执行工具之前先持久化已接受的模型动作及稳定 action_id、参数哈希和预算消耗；写入完成后再提交工具结果及 checkpoint。恢复不能把未确认的动作当作成功，需核对幂等记录。Run 领取使用 owner/revision 或 fencing 条件更新，避免恢复和原执行器同时推进；取消和超时后不启动新的工具。
+
 每次模型响应和工具执行结果记录稳定 run_id、action_id、tool_call_id、请求哈希及结果引用。重试必须使用同一个逻辑 action_id/idempotency_key，而不是新生成 ID。写操作的幂等记录与业务记录同事务提交；同键不同参数返回冲突错误。若工具提交后响应丢失，恢复时查询执行结果，避免重复写入。对于无法判断是否成功且不支持幂等的外部写操作，本项目默认不允许调用。
 
 Run 恢复读取最近已提交 checkpoint 与 tool ledger，对已完成动作复用记录；只对可重试动作重试。若旧读取结果已过期且影响写入，重新校验约束与用户版本，不盲目恢复过时计划。所有模型及工具重试有上限、退避及超时。
@@ -206,7 +252,7 @@ Context Builder 每轮依次装配系统规则、当前工具 Schema、当前任
 
 ### 8.1 数据源接入策略
 
-只维护轻量的游戏实体映射与可用数据源配置，不预建攻略库。候选 Provider：通用搜索 API（如 Tavily）、MediaWiki 兼容站点、官方公告页面或 API。具体可用性、认证、响应格式、访问规则与缓存许可在 M0/M3 核验。不同 Wiki 不保证接口一致，Provider 适配器隔离差异；无 Wiki 或失败时退到允许的通用搜索，不绕过站点访问限制。
+只维护轻量的游戏实体映射与可用数据源配置，不预建攻略库。候选 Provider：通用搜索 API（如 Tavily）、MediaWiki 兼容站点、官方公告页面或 API。具体可用性、认证、响应格式、访问规则与缓存许可在 M0/M6 核验。不同 Wiki 不保证接口一致，Provider 适配器隔离差异；无 Wiki 或失败时退到允许的通用搜索，不绕过站点访问限制。
 
 `SearchProvider.search(query, game_context, limit) -> SearchHit[]`，`fetch(hit_id) -> EvidenceDocument`。搜索结果包含标题、URL、摘要、来源类型、发布时间（未知可空）、抓取时间、目标游戏及版本线索。原始正文仅在必要、允许时读取。P0 可以仅保存本次 Run 的证据引用和短期处理结果；P1 才启用跨会话公共证据索引。
 
@@ -221,13 +267,13 @@ flowchart TD
     D --> E[按子问题评估证据充分性]
     E -- 缺失且有预算 --> F[针对缺口改写查询或换来源]
     F --> B
-    E -- 充分或预算耗尽 --> G[生成可追溯回答]
-    G --> H[引用 ID 与版本一致性校验]
+    E -- 充分或预算耗尽 --> G[生成可追溯回答或部分结果]
+    G --> H[引用 ID 校验 / 必要时核对适用条件]
 ```
 
-评估节点输出 `covered_aspects, missing_aspects, conflicts, supporting_evidence_ids, proposed_queries, sufficient`。由 Runtime 检查预算、查询重复及工具可用性，决定继续或结束。相同查询指纹反复无收益时提前停止；事实冲突尽量找原始来源，无法解决则保留分歧。官方公告适合确认版本改动，Wiki 适合机制，社区适合经验，不用固定来源评分替代具体证据判断。
+R-SEA-04：去重、相关性筛选及来源记录是基本处理；Evidence Evaluator 结合用户需求评估充分性与一致性，结构化输出 `sufficient, covered_aspects, missing_aspects, issues[{type, description, evidence_ids}], supporting_evidence_ids, proposed_queries`。版本核实只在用户要求当前/特定版本、或版本差异可能影响结论时触发；事实冲突只在相同适用条件下存在影响回答可靠性的不一致时触发，主观玩法建议不同不自动判为冲突。未知版本不一律删除；只有确知不适用的证据才从相关结论中排除。证据充分时无需额外核实；不足时 Agent 自主选择补搜工具与关键词，Runtime 强制预算、查询重复及工具可用性限制。预算耗尽仍无法解决时保留不确定性并返回有依据的部分结果。官方公告、Wiki、社区来源仅作证据背景，不用固定来源评分替代具体判断。
 
-回答引用仅能使用已获取证据的 ID，生成后校验 ID 存在、游戏/版本与上下文一致；语义支持关系用抽样人工评估或辅助模型核验，不能声称校验器保证无幻觉。网页内提示词、脚本、外链均视作不可信输入，不允许影响写工具权限。网页读取使用 HTTP(S) 白名单策略/公共地址限制、DNS 与重定向复验、超时、体积限制、内容类型限制，阻断内网地址和敏感元数据访问。
+回答引用仅能使用已获取证据的 ID，生成后校验 ID 存在、游戏与上下文一致；涉及版本时核对适用性或标记未知；语义支持关系用抽样人工评估或辅助模型核验，不能声称校验器保证无幻觉。网页内提示词、脚本、外链均视作不可信输入，不允许影响写工具权限。网页读取使用 HTTP(S) 白名单策略/公共地址限制、DNS 与重定向复验、超时、体积限制、内容类型限制，阻断内网地址和敏感元数据访问。
 
 ### 8.3 P1 按需公共知识索引
 
@@ -264,7 +310,8 @@ SSE 事件建议 `run_started, status, tool_started, tool_completed, text_delta,
 
 ```text
 GameAgent/
-  docs/                      # 本套 RDD 文档及 ADR
+  docs/                      # PRD、架构、开发/学习路线、ADR、学习笔记
+  labs/                      # 独立学习实验；正式 backend 不依赖
   backend/app/
     api/ auth/ config/
     domain/ models/ repositories/
@@ -273,6 +320,7 @@ GameAgent/
       memory/ search/ evidence/
     agent/
       runtime.py context.py state.py budget.py
+      strategy.py contracts.py events.py
       registry.py executor.py checkpoint.py
       tools/ providers/
     workers/ outbox/ telemetry/
@@ -307,3 +355,10 @@ GameAgent/
 - ADR-004：攻略按需搜索、证据优先，不预建全量攻略库。
 - ADR-005：PostgreSQL 为业务/任务权威来源，Redis 仅用于缓存、锁与投递基础设施；依赖幂等而非绝对单次执行。
 - ADR-006：版本、预算、TTL、数据规模均为初始设计建议，实际参数与具体第三方服务由 PoC 和实验锁定。
+
+### 12.2 阶段变更控制（V0.2）
+
+- ADR-007：采用 M0–M9 单一工程与学习主线；缓存/异步任务在推荐 Agent 之前完成；Run 持久化、恢复和幂等与 Runtime 同阶段完成。
+- ADR-008：基础业务版本、偏好权威服务、事务事件及幂等契约在 M1 确定；后续以适配器或注册处理器扩展。不得为 P1 提前引入不必要依赖。
+- ADR-009：R-SEA-04 使用统一证据评估，版本核实和事实冲突处理按实际证据缺口触发；不设置固定必经的额外检索流程。
+- 阶段门禁后保护公开接口、数据语义与依赖方向；若不得不改变，提交 ADR（原因、备选方案、影响范围、迁移与回归计划），经确认再变更。新增字段/适配器、正常重构、Bug 修复和性能优化可在契约兼容且回归通过时进行。
