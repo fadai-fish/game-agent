@@ -1,13 +1,13 @@
 # GameAgent 技术与架构设计文档
 
-> 版本：V0.2｜状态：依赖顺序修订，待 M0 契约确认｜日期：2026-12-01
+> 版本：V0.3｜状态：技术方案收敛，待 M0 契约确认｜日期：2026-12-07
 > 需求基线：[PRD](01_PRD.md) · 交付规划：[开发路线规划](03_Roadmap.md) · [学习路线](04_Learning_Roadmap.md)
 
 ## 1. 架构目标与选型原则
 
 GameAgent 包含游戏推荐与攻略搜索两项核心业务。两者共享用户数据、会话状态、记忆管理及统一 Agent Runtime，但内部推荐算法、外部知识获取逻辑独立实现。采用模块化单体 + 独立异步 Worker，避免在个人项目初期拆分过多微服务。
 
-以需求为技术选型依据：确定性过滤、排序、权限、计算与事务由代码负责；LLM 负责语言理解、动态工具选择、复杂任务拆解、证据分析和解释。所有工具输出为可验证的结构化数据；不把推荐、检索的内部每一步都拆成 LLM 决策。Steam 只读；公共攻略按需搜索，不做全游戏知识库。技术栈及参数均为设计提案，需在 M0 完成接口与数据验证。本版以 PRD V0.1（含 R-SEA-04 修订）为不变的业务基线；M0–M9 为唯一正式开发顺序。P1 不得成为 P0 的运行依赖。
+以需求为技术选型依据：确定性过滤、排序、权限、计算与事务由代码负责；LLM 负责语言理解、动态工具选择、复杂任务拆解、证据分析和解释。所有工具输出为可验证的结构化数据；不把推荐、检索的内部每一步都拆成 LLM 决策。Steam 只读；公共攻略按需搜索，不做全游戏知识库。技术栈及参数均为设计提案，需在 M0 完成接口与数据验证。本版以 PRD V0.3（保留 R-SEA-04 及其他需求与验收编号）为业务基线；M0–M9 为唯一正式开发顺序。P1 不得成为 P0 的运行依赖。
 
 ### 1.1 依赖顺序与结构稳定原则
 
@@ -90,8 +90,8 @@ flowchart TD
 | game_embeddings | game_id、embedding、embedding_model_version、content_hash；唯一组合约束 |
 | library_entries | user_id、game_id、owned_status、play_status、playtime、rating、source；UNIQUE(user_id,game_id) |
 | game_lists / list_items | user_id、list_id、game_id、position；清单项目唯一；外键及所有权校验 |
-| behavior_events | event_id、user_id、game_id、type、payload、created_at；在线事件追加记录，离线训练数据分离 |
-| user_profiles | user_id、inferred_preferences、source_behavior_version、computed_at；与显式偏好区分 |
+| behavior_events | event_id、user_id、game_id、type、payload、created_at；在线事件追加记录，评测数据与真实用户行为分离 |
+| user_profiles | user_id、inferred_preferences（含正负兴趣向量或其引用）、source_behavior_version、computed_at；与显式偏好区分 |
 | memories | id、user_id、scope、scope_id、key、value、polarity、hardness、provenance、status、revision、updated_at；有效记录可追溯 |
 | conversations / messages | conversation_id、user_id、message_id、role、content、seq；用户隔离、稳定消息顺序 |
 | agent_runs / tool_calls | run_id、status、checkpoint、budget、tool_call_id、args、result_ref、error、attempt、timestamps |
@@ -108,7 +108,7 @@ M1 建立 users、目录、库、清单、行为事件、显式偏好（memories
 
 用户显式偏好由同一个 PreferenceService 读写，M1 可通过确定性接口/fixture 设置，M5 增加 LLM 提取与场景化读取，不能另建第二套权威偏好库。行为版本与画像版本单调递增；行为提交和显式偏好提交分别与对应版本同事务。画像计算结果带 source_behavior_version，旧结果不能覆盖新结果；发布画像时递增 profile_version。目录、索引和模型版本通过有效快照发布，不在未构建完毕时切换。
 
-数据导入需记录来源、快照日期、许可、字段覆盖率、重复率及对齐率。先验证同一 Steam AppID 与其他源标识的映射，不用字符串近似匹配直接覆盖已有实体。离线推荐数据只用于实验，避免混入真实用户数据。对游戏版本、语言、联机模式、人数等属性保留来源及未知状态。
+数据导入需记录来源、快照日期、许可、字段覆盖率、重复率及对齐率。先验证同一 Steam AppID 与其他源标识的映射，不用字符串近似匹配直接覆盖已有实体。小样本行为 fixture 用于验证画像及个性化逻辑；公开交互数据仅在有许可且可对齐时用于可选离线效果评测，避免混入真实用户数据。对游戏版本、语言、联机模式、人数等属性保留来源及未知状态。
 
 ## 5. 游戏推荐服务（R-REC-01~05）
 
@@ -135,7 +135,7 @@ M2 冻结 RecommendationRequest/RecommendationResult 契约和版本快照读取
 1. 读取当前用户版本、显式偏好、可用画像与资产范围；将长期硬排除与当轮明确约束合并。冲突不可静默放宽。
 2. 根据已知硬性条件预过滤候选；BM25、Dense Retrieval、用户画像内容召回独立执行。首页无查询时跳过无意义的 BM25 查询，使用画像/热门/内容召回。
 3. 使用 RRF 融合候选排名：`RRF(g) = sum(1/(k+rank_i(g)))`，k 初始建议 60，未出现通道贡献为 0。候选数及权重由验证集选择。
-4. 对候选进行相关性与个性化排序。建议以归一化的语义相关性、用户偏好匹配及质量信号加权；冷启动使用热门/内容信号。协同过滤 ALS/ItemCF 属于候选扩展，需要真实行为数据对齐后再决定。
+4. 对候选进行相关性与个性化排序。建议以归一化的语义相关性、用户偏好匹配及质量信号加权；冷启动使用热门/内容信号。内容画像基于预训练游戏 Embedding：按评分、收藏、游玩等有效行为赋予权重并进行时间衰减，分别聚合正向与负向兴趣向量（缺失信号不视为负向）；排序结合当前查询、显式偏好、兴趣匹配与质量信号，具体权重、衰减及融合公式由 M2 实验确定。首页无查询时以画像、显式偏好与质量信号为主；对话推荐优先满足当前需求，长期硬排除仍按授权规则处理。本版不实现协同过滤、不自行训练推荐模型、不依赖大规模交互数据。
 5. 最终严格校验硬性约束（未知不视为满足），过滤已排除/已玩游戏，返回 Top-K。候选不足可按用户授权扩大范围，不能擅自降低要求。
 
 ### 5.3 版本化推荐缓存（R-ENG-01）
@@ -214,7 +214,7 @@ Run 状态：`CREATED → RUNNING → WAITING_USER / SUCCEEDED / PARTIAL / FAILE
 | 工具 | 作用 | 属性 |
 |---|---|---|
 | search_games / get_game_details | 游戏检索与详情 | 本地只读 |
-| recommend_games | 召回、融合、过滤、排序一体化 | 本地只读 |
+| recommend_games | 召回、融合、过滤、排序一体化，内部直接传递候选，不设专用 Candidate Bus | 本地只读 |
 | get_user_library / get_preferences | 用户资产、偏好 | 授权只读 |
 | update_preferences / update_game_status | 更新显式偏好与状态 | 本地写入、幂等 |
 | create_game_list / update_game_list | 创建和更新清单 | 本地写入、幂等 |
@@ -246,7 +246,7 @@ Run 恢复读取最近已提交 checkpoint 与 tool ledger，对已完成动作�
 
 Memory Extractor 对用户明确表达输出结构化操作建议：`scope, key, value, action(add/update/revoke/ignore), evidence_message_id, confidence`。规则层校验是否为长期表达、是否有用户授权、作用域及冲突。当前临时条件放 Working State；明确长期修改同步提交并递增 profile_version；推断画像异步计算且不得覆盖显式排除。用户可以直接修改或删除记忆。场景规则按具体性优先，当前明确例外可仅作用于本任务；歧义需澄清，不能从短期行为擅自形成永久禁令。
 
-Context Builder 每轮依次装配系统规则、当前工具 Schema、当前任务/游戏 ID、必要的结构化长期记忆、相关历史摘要与最近消息、工具结果引用及当前用户输入。硬约束、用户授权与当前任务状态不可被摘要丢弃；工具结果过大时保存在受权限控制的结果存储，模型先看结构化摘要和引用 ID，按需读取证据。P1 比较全量历史与动态加载的实际收益。
+Context Builder 按每轮决策需要装配系统规则、当前工具 Schema、当前任务/游戏 ID、必要的结构化长期记忆、相关近期消息、必要工具结果或引用及当前用户输入。RunState/Working State 是 Runtime 管理的共享执行状态，不等同于模型输入；Context Builder 通过规则筛选、消息组织、结果字段/数量限制与基础 Token 预算控制上下文，保留硬约束、用户授权及工具消息配对。M4 建立基础状态与上下文接口，M5 加入相关记忆和多轮约束，M6 接入 Run 级证据存储、证据引用及经筛选的证据片段；证据处理归 Search/Evidence Service，不重复建设。通用大型工具结果自动卸载、按需加载和高级历史/证据压缩属于 M8/P1，按实际规模和评测收益选做，不作为 P0 前置。
 
 ## 8. Agentic Search 与证据处理（R-SEA-01~06）
 
@@ -356,9 +356,10 @@ GameAgent/
 - ADR-005：PostgreSQL 为业务/任务权威来源，Redis 仅用于缓存、锁与投递基础设施；依赖幂等而非绝对单次执行。
 - ADR-006：版本、预算、TTL、数据规模均为初始设计建议，实际参数与具体第三方服务由 PoC 和实验锁定。
 
-### 12.2 阶段变更控制（V0.2）
+### 12.2 阶段变更控制（V0.3）
 
 - ADR-007：采用 M0–M9 单一工程与学习主线；缓存/异步任务在推荐 Agent 之前完成；Run 持久化、恢复和幂等与 Runtime 同阶段完成。
 - ADR-008：基础业务版本、偏好权威服务、事务事件及幂等契约在 M1 确定；后续以适配器或注册处理器扩展。不得为 P1 提前引入不必要依赖。
 - ADR-009：R-SEA-04 使用统一证据评估，版本核实和事实冲突处理按实际证据缺口触发；不设置固定必经的额外检索流程。
+- ADR-010：推荐使用预训练 Embedding 与内容兴趣画像，不实现协同过滤或自训推荐模型；推荐工具内部封装算法，不新增 Candidate Bus；基础 ContextBuilder/RunState 和 Run 级证据管理为 P0，通用结果卸载与高级压缩为可选 P1。
 - 阶段门禁后保护公开接口、数据语义与依赖方向；若不得不改变，提交 ADR（原因、备选方案、影响范围、迁移与回归计划），经确认再变更。新增字段/适配器、正常重构、Bug 修复和性能优化可在契约兼容且回归通过时进行。
